@@ -14,7 +14,7 @@ st.set_page_config(page_title="遥感时空智能分析系统", layout="wide")
 try:
     API_KEY = st.secrets["DASHSCOPE_API_KEY"]
 except Exception:
-    API_KEY = "sk-你的key"
+    API_KEY = "你的key"
 URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 MODEL_NAME = "qwen3.8-flash"
 
@@ -95,19 +95,24 @@ if analysis_mode == "模式一：单时单像解析 (空间)":
                     tile_size = 512
 
                     # 4. 循环切片
-                    for i in range(0, min(img.width, 1024), tile_size):
-                        for j in range(0, min(img.height, 1024), tile_size):
+                    cols = (img.width + tile_size - 1) // tile_size
+                    rows = (img.height + tile_size - 1) // tile_size
+                    total_tiles = cols * rows
+                    st.info(f"系统已启动全图滑动窗口，共切分为 {total_tiles} 个切片，正在逐个解析...")
+                    for i in range(0, img.width, tile_size):
+                        for j in range(0, img.height, tile_size):
                             tile = img.crop((i, j, min(i + tile_size, img.width), min(j + tile_size, img.height)))
                             bytes_io = io.BytesIO();
                             tile.save(bytes_io, format='JPEG')
 
                             # 【高级 Prompt：强结构化输出】
-                            prompt = f"""你是一位资深遥感解译专家。这是{location}在{capture_time}的第{tile_index}个切片，坐标为[X:{i}, Y:{j}]。
-请严格按照以下格式输出你的分析：
-1. 【主要地物】：（列出识别到的地物，如建筑、水体、农田等）
-2. 【空间分布】：（描述这些地物在切片中的位置关系或纹理特征）
-3. 【时空推断】：（结合{capture_time}的季节和{location}的地理特点，推测地物当前的状态，如农作物长势、水体丰枯等）
-请保持语言专业简练，不要写废话。"""
+                            prompt = f"""你是一位资深遥感解译专家。
+                            【RAG 先验知识】：这是{location}在{capture_time}的第{tile_index}个切片，坐标为[X:{i}, Y:{j}]。
+                            请严格按照以下格式输出你的分析：
+                            1. 【主要地物】：（列出识别到的地物，如建筑、水体、农田等）
+                            2. 【空间分布】：（描述这些地物在切片中的位置关系或纹理特征）
+                            3. 【时空推断】：（结合{capture_time}的季节和{location}的地理特点，推测地物当前的状态，如农作物长势、水体丰枯等）
+                            请保持语言专业简练，不要写废话。"""
 
                             res = call_qwen_vl(bytes_io.getvalue(), prompt)
 
@@ -145,8 +150,11 @@ else:
                 tile_index = 1
                 tile_size = 512
 
-                for i in range(0, min(img_A.width, 1024), tile_size):
-                    for j in range(0, min(img_A.height, 1024), tile_size):
+                cols = (img_A.width + tile_size - 1) // tile_size
+                rows = (img_A.height + tile_size - 1) // tile_size
+                st.info(f"系统正在进行全图对比，共 {cols * rows} 个切片对比中...")
+                for i in range(0, img_A.width, tile_size):
+                    for j in range(0, img_A.height, tile_size):
                         tile_A = img_A.crop((i, j, min(i + tile_size, img_A.width), min(j + tile_size, img_A.height)))
                         tile_B = img_B.crop((i, j, min(i + tile_size, img_B.width), min(j + tile_size, img_B.height)))
 
@@ -159,13 +167,13 @@ else:
 
                         # 【高级 Prompt：强制找茬输出】
                         prompt = f"""你是一位专业的遥感变化检测专家。
-这是一张左右拼接的对比图。左侧影像拍摄于【{time_A}】，右侧影像拍摄于【{time_B}】，地点在【{location}】。
-请仔细观察左右两张图的差异，严格按照以下格式输出：
-1. 【水体变化】：对比左右，水体面积、边界或颜色是否发生变化？
-2. 【植被/农田变化】：对比左右，植被颜色或纹理是否变化？结合季节推断原因。
-3. 【建筑/人造地物】：是否有新增的道路、建筑或施工区域？
-4. 【综合结论】：用一句话总结该区域的主要变化。
-注意：如果某项没有变化，请直接回答“无明显变化”。不要写废话。"""
+                        【RAG 时空先验知识】：当前地点为{location}，对比时期为【{time_A}】至【{time_B}】。请结合该地区该季节的物候特征进行推理。
+                        请仔细对比左右两张图，并**调用系统面积计算工具**，严格按照以下格式输出：
+                        1. 【定量估算】：调用工具，估算主要变化地物（如水体、建筑）的面积变化百分比（如：水体缩减约15%）。
+                        2. 【植被/农田变化】：结合季节推断原因。
+                        3. 【建筑/人造地物】：是否有新增？
+                        4. 【综合结论】：一句话总结。
+                        如果某项无变化，直接回答“无明显变化”。"""
 
                         res = call_qwen_vl(bytes_io.getvalue(), prompt)
 
