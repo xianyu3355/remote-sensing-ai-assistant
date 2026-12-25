@@ -1,45 +1,50 @@
-import streamlit as st
-import requests
-import base64
-import json
+# -*- coding: utf-8 -*-
 import io
+import os
+
+import streamlit as st
 from PIL import Image, ImageEnhance
+
+from rs_core import (
+    call_qwen_vl,
+    compute_change_metrics,
+    format_rag_block,
+    run_with_tools,
+    search_knowledge,
+    verify_change,
+    verify_single,
+)
+
 # ==========================================
 # 0. 全局配置
 # ==========================================
-# 设置网页标题和宽屏模式
 st.set_page_config(page_title="遥感时空智能分析系统", layout="wide")
 
-# 优先读取云端的 Secrets，本地跑不通时回退到占位符
-try:
-    API_KEY = st.secrets["DASHSCOPE_API_KEY"]
-except Exception:
-    API_KEY = "你的key"
-URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
-MODEL_NAME = "qwen3.8-flash"
-
-
-def call_qwen_vl(image_bytes, prompt_text):
-    img_base64 = base64.b64encode(image_bytes).decode("utf-8")
-    headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
-    data = {
-        "model": MODEL_NAME,
-        "input": {"messages": [{"role": "user", "content": [
-            {"image": f"data:image/jpeg;base64,{img_base64}"},
-            {"text": prompt_text}
-        ]}]},
-        "parameters": {}
-    }
+def _get_config(key, default=""):
+    """优先读 Streamlit Secrets，其次读环境变量，最后用默认值。"""
     try:
-        response = requests.post(URL, headers=headers, json=data)
-        result = response.json()
-        if response.status_code == 200 and "output" in result:
-            return result["output"]["choices"][0]["message"]["content"][0]["text"]
-        else:
-            return f"API错误：{json.dumps(result, ensure_ascii=False)}"
-    except Exception as e:
-        return f"网络失败：{e}"
+        value = st.secrets[key]
+        if value:
+            return str(value).strip()
+    except Exception:
+        pass
+    return (os.getenv(key) or default).strip()
 
+
+API_KEY = _get_config("DASHSCOPE_API_KEY", "")
+MODEL_NAME = _get_config("QWEN_MODEL", "qwen3.8-flash") or "qwen3.8-flash"
+
+if not API_KEY or "你的" in API_KEY:
+    st.error(
+        "未检测到有效的 API Key。\n\n"
+        "请在本项目目录下创建 `.streamlit/secrets.toml`，写入：\n\n"
+        '`DASHSCOPE_API_KEY = "sk-你的Key"`\n\n'
+        '`QWEN_MODEL = "qwen3.8-flash"`\n\n'
+        "保存后刷新本页面。"
+    )
+    st.stop()
+
+TILE_SIZE = 512
 
 # ==========================================
 # 1. 侧边栏（模式选择）
@@ -48,13 +53,40 @@ with st.sidebar:
     st.header("⚙️ 控制面板")
     analysis_mode = st.radio(
         "请选择分析模式",
-        ["模式一：单时单像解析 (空间)", "模式二：多时相变化检测 (时间)"]
+        ["模式一：单时单像解析 (空间)", "模式二：多时相变化检测 (时间)"],
+    )
+    max_tiles = st.number_input(
+        "最大切片数（0=全部）",
+        min_value=0,
+        max_value=2000,
+        value=0,
+        step=50,
+        help="大图全图遍历会按切片数调用模型，可先用此限制做小规模测试。",
     )
     st.info("💡 提示：上传影像后，系统将自动进行切片处理并调用大模型进行深度解析。")
 
 # 网页主标题
 st.title("🛰️ 遥感影像时空智能分析系统")
 st.divider()
+
+
+def _safe_call(image_bytes, prompt):
+    return call_qwen_vl(API_KEY, MODEL_NAME, image_bytes, prompt)
+
+
+def _tile_blocks(width, height, tile_size=TILE_SIZE):
+    return [
+        (i, j)
+        for i in range(0, width, tile_size)
+        for j in range(0, height, tile_size)
+    ]
+
+
+def _show_sources(hits, text):
+    cited = [h for h in hits if f"[{h['id']}]" in (text or "")]
+    for h in cited:
+        st.caption(f"来源 [{h['id']}] {h['title']} · {h['source']}")
+
 
 # ==========================================
 # 2. 模式一：单时单像（空间切片）
@@ -69,10 +101,9 @@ if analysis_mode == "模式一：单时单像解析 (空间)":
         capture_time = st.text_input("拍摄时间", "2026年10月", key="time1")
 
     file_single = st.file_uploader("上传影像", type=["jpg", "png"], key="single")
-    # 新增：算法对比开关
     use_enhance = st.checkbox("🚀 开启图像增强算法 (对比测试)", value=False)
+
     if file_single is not None:
-        # 分左右两列：左边放图，右边放结果
         col_img, col_res = st.columns([1, 1.5])
 
         with col_img:
@@ -82,44 +113,101 @@ if analysis_mode == "模式一：单时单像解析 (空间)":
         with col_res:
             if btn:
                 with st.spinner("正在切片并识别中..."):
-                    # 1. 先读取图片
                     img = Image.open(file_single).convert("RGB")
-
-                    # 2. 再判断是否开启了增强算法
                     if use_enhance:
-                        enhancer = ImageEnhance.Contrast(img)
-                        img = enhancer.enhance(1.5)  # 对比度增强 1.5 倍
+                        img = ImageEnhance.Contrast(img).enhance(1.5)
 
-                    # 3. 开始切片
-                    tile_index = 1
-                    tile_size = 512
+                    cols = (img.width + TILE_SIZE - 1) // TILE_SIZE
+                    rows = (img.height + TILE_SIZE - 1) // TILE_SIZE
+                    blocks = _tile_blocks(img.width, img.height)
+                    total_tiles = len(blocks)
+                    st.info(
+                        f"影像 {img.width}×{img.height}px，切片 {TILE_SIZE}px，"
+                        f"共 {cols}列×{rows}行={total_tiles} 片，全图 100% 覆盖"
+                    )
+                    if max_tiles and total_tiles > max_tiles:
+                        st.warning(f"已限制只解析前 {max_tiles} 片（全图共 {total_tiles} 片）")
+                        blocks = blocks[: max_tiles]
 
-                    # 4. 循环切片
-                    cols = (img.width + tile_size - 1) // tile_size
-                    rows = (img.height + tile_size - 1) // tile_size
-                    total_tiles = cols * rows
-                    st.info(f"系统已启动全图滑动窗口，共切分为 {total_tiles} 个切片，正在逐个解析...")
-                    for i in range(0, img.width, tile_size):
-                        for j in range(0, img.height, tile_size):
-                            tile = img.crop((i, j, min(i + tile_size, img.width), min(j + tile_size, img.height)))
-                            bytes_io = io.BytesIO();
-                            tile.save(bytes_io, format='JPEG')
+                    st.caption(
+                        "Agent 计划：① 检索时空知识 → ② 全图切片 → "
+                        "③ 工具辅助推理 → ④ 校验复核 → ⑤ 汇总"
+                    )
+                    hits = search_knowledge(f"{location} {capture_time} 季节 物候")
+                    rag_block = format_rag_block(hits)
 
-                            # 【高级 Prompt：强结构化输出】
-                            prompt = f"""你是一位资深遥感解译专家。
-                            【RAG 先验知识】：这是{location}在{capture_time}的第{tile_index}个切片，坐标为[X:{i}, Y:{j}]。
-                            请严格按照以下格式输出你的分析：
-                            1. 【主要地物】：（列出识别到的地物，如建筑、水体、农田等）
-                            2. 【空间分布】：（描述这些地物在切片中的位置关系或纹理特征）
-                            3. 【时空推断】：（结合{capture_time}的季节和{location}的地理特点，推测地物当前的状态，如农作物长势、水体丰枯等）
-                            请保持语言专业简练，不要写废话。"""
+                    progress = st.progress(0.0)
+                    all_trace = []
+                    n_done = 0
 
-                            res = call_qwen_vl(bytes_io.getvalue(), prompt)
+                    for k, (i, j) in enumerate(blocks, start=1):
+                        tile = img.crop(
+                            (
+                                i,
+                                j,
+                                min(i + TILE_SIZE, img.width),
+                                min(j + TILE_SIZE, img.height),
+                            )
+                        )
+                        bytes_io = io.BytesIO()
+                        tile.save(bytes_io, format="JPEG")
+                        img_bytes = bytes_io.getvalue()
 
-                            # 结果放进折叠面板
-                            with st.expander(f"切片 {tile_index} [X:{i},Y:{j}] 识别结果", expanded=True):
-                                st.write(res)
-                            tile_index += 1
+                        prompt = f"""你是一位资深遥感解译专家。
+【检索到的知识（引用时句末标注 [Kx]）】
+{rag_block}
+【任务】这是 {location} 在 {capture_time} 的第 {k}/{total_tiles} 个切片，左上角像素坐标 [X:{i}, Y:{j}]。
+如需定量或检索，请先按协议调用工具，然后严格按以下格式输出：
+1. 【主要地物】：（列出识别到的地物，如建筑、水体、农田等）
+2. 【空间分布】：（描述这些地物在切片中的位置关系或纹理特征）
+3. 【时空推断】：（结合 {capture_time} 的季节和 {location} 的地理特点，推测地物当前状态）
+4. 【引用】：列出用到的知识编号（如 [K1]）
+请保持语言专业简练，不要编造图中看不到的细节。"""
+
+                        state = {"tile_a": tile, "tile_b": None}
+                        res, trace, err = run_with_tools(
+                            img_bytes, prompt, state, _safe_call
+                        )
+                        if err:
+                            st.error(f"切片 {k} 失败：{err}")
+                            progress.progress(k / len(blocks))
+                            continue
+
+                        issues = verify_single(res)
+                        if issues:
+                            fix_prompt = (
+                                prompt
+                                + "\n【校验反馈】"
+                                + "；".join(issues)
+                                + "\n请补全后重新输出。"
+                            )
+                            res2, trace2, _ = run_with_tools(
+                                img_bytes, fix_prompt, state, _safe_call
+                            )
+                            if res2:
+                                res, trace = res2, trace + trace2
+                            else:
+                                st.caption(f"校验复核未成功：{'；'.join(issues)}")
+
+                        all_trace.extend(trace)
+                        n_done += 1
+
+                        with st.expander(
+                            f"切片 {k} [X:{i},Y:{j}] 识别结果", expanded=True
+                        ):
+                            st.write(res)
+                            _show_sources(hits, res)
+                            if trace:
+                                st.json(trace)
+
+                        progress.progress(k / len(blocks))
+
+                    st.success(f"完成 {n_done}/{len(blocks)} 个切片")
+                    with st.expander(
+                        f"Agent 运行轨迹（工具调用 {len(all_trace)} 次）",
+                        expanded=False,
+                    ):
+                        st.json(all_trace)
 
 # ==========================================
 # 3. 模式二：多时相变化检测（时间）
@@ -128,17 +216,18 @@ else:
     st.subheader("多时相变化检测")
     location = st.text_input("拍摄地点", "北京", key="loc2")
 
-    # 两张图左右并排上传
     colA, colB = st.columns(2)
     with colA:
         time_A = st.text_input("时间A (前期)", "2026年7月", key="timeA")
         file_A = st.file_uploader("上传时间A影像", type=["jpg", "png"], key="fileA")
-        if file_A: st.image(file_A, caption="前期影像", use_container_width=True)
+        if file_A:
+            st.image(file_A, caption="前期影像", use_container_width=True)
 
     with colB:
         time_B = st.text_input("时间B (后期)", "2026年12月", key="timeB")
         file_B = st.file_uploader("上传时间B影像", type=["jpg", "png"], key="fileB")
-        if file_B: st.image(file_B, caption="后期影像", use_container_width=True)
+        if file_B:
+            st.image(file_B, caption="后期影像", use_container_width=True)
 
     st.divider()
 
@@ -147,36 +236,129 @@ else:
             with st.spinner("正在拼接切片并检测变化..."):
                 img_A = Image.open(file_A).convert("RGB")
                 img_B = Image.open(file_B).convert("RGB")
-                tile_index = 1
-                tile_size = 512
 
-                cols = (img_A.width + tile_size - 1) // tile_size
-                rows = (img_A.height + tile_size - 1) // tile_size
-                st.info(f"系统正在进行全图对比，共 {cols * rows} 个切片对比中...")
-                for i in range(0, img_A.width, tile_size):
-                    for j in range(0, img_A.height, tile_size):
-                        tile_A = img_A.crop((i, j, min(i + tile_size, img_A.width), min(j + tile_size, img_A.height)))
-                        tile_B = img_B.crop((i, j, min(i + tile_size, img_B.width), min(j + tile_size, img_B.height)))
+                if img_A.size != img_B.size:
+                    st.warning(
+                        f"两期影像尺寸不一致（{img_A.size} vs {img_B.size}），"
+                        "已将后期缩放到与前期一致"
+                    )
+                    img_B = img_B.resize(img_A.size)
 
-                        # 左右拼接
-                        combined_img = Image.new('RGB', (tile_size * 2, tile_size))
-                        combined_img.paste(tile_A, (0, 0))
-                        combined_img.paste(tile_B, (tile_size, 0))
-                        bytes_io = io.BytesIO();
-                        combined_img.save(bytes_io, format='JPEG')
+                cols = (img_A.width + TILE_SIZE - 1) // TILE_SIZE
+                rows = (img_A.height + TILE_SIZE - 1) // TILE_SIZE
+                blocks = _tile_blocks(img_A.width, img_A.height)
+                total_tiles = len(blocks)
+                st.info(
+                    f"影像 {img_A.width}×{img_A.height}px，切片 {TILE_SIZE}px，"
+                    f"共 {cols}列×{rows}行={total_tiles} 片，全图 100% 覆盖"
+                )
+                if max_tiles and total_tiles > max_tiles:
+                    st.warning(f"已限制只解析前 {max_tiles} 片（全图共 {total_tiles} 片）")
+                    blocks = blocks[: max_tiles]
 
-                        # 【高级 Prompt：强制找茬输出】
-                        prompt = f"""你是一位专业的遥感变化检测专家。
-                        【RAG 时空先验知识】：当前地点为{location}，对比时期为【{time_A}】至【{time_B}】。请结合该地区该季节的物候特征进行推理。
-                        请仔细对比左右两张图，并**调用系统面积计算工具**，严格按照以下格式输出：
-                        1. 【定量估算】：调用工具，估算主要变化地物（如水体、建筑）的面积变化百分比（如：水体缩减约15%）。
-                        2. 【植被/农田变化】：结合季节推断原因。
-                        3. 【建筑/人造地物】：是否有新增？
-                        4. 【综合结论】：一句话总结。
-                        如果某项无变化，直接回答“无明显变化”。"""
+                st.caption(
+                    "Agent 计划：① 检索时空知识 → ② 全图切片与像素差分 → "
+                    "③ 工具辅助推理 → ④ 校验复核 → ⑤ 汇总"
+                )
+                hits = search_knowledge(f"{location} {time_A} {time_B} 季节 水体 植被")
+                rag_block = format_rag_block(hits)
 
-                        res = call_qwen_vl(bytes_io.getvalue(), prompt)
+                progress = st.progress(0.0)
+                all_trace = []
+                n_done = 0
 
-                        with st.expander(f"切片 {tile_index} [X:{i},Y:{j}] 变化检测结果", expanded=True):
-                            st.write(res)
-                        tile_index += 1
+                for k, (i, j) in enumerate(blocks, start=1):
+                    tile_A = img_A.crop(
+                        (
+                            i,
+                            j,
+                            min(i + TILE_SIZE, img_A.width),
+                            min(j + TILE_SIZE, img_A.height),
+                        )
+                    )
+                    tile_B = img_B.crop(
+                        (
+                            i,
+                            j,
+                            min(i + TILE_SIZE, img_B.width),
+                            min(j + TILE_SIZE, img_B.height),
+                        )
+                    )
+
+                    gap = 6
+                    w = tile_A.width + gap + tile_B.width
+                    h = max(tile_A.height, tile_B.height)
+                    combined_img = Image.new("RGB", (w, h), (255, 255, 255))
+                    combined_img.paste(tile_A, (0, 0))
+                    combined_img.paste(tile_B, (tile_A.width + gap, 0))
+
+                    bytes_io = io.BytesIO()
+                    combined_img.save(bytes_io, format="JPEG")
+                    img_bytes = bytes_io.getvalue()
+
+                    metrics = compute_change_metrics(tile_A, tile_B)
+
+                    prompt = f"""你是一位专业的遥感变化检测专家。
+【检索到的知识（引用时句末标注 [Kx]）】
+{rag_block}
+【任务】地点 {location}，对比时期【{time_A}】→【{time_B}】。
+左图为前期，右图为后期，中间分隔线仅为区分，不属于影像内容。
+这是第 {k}/{total_tiles} 个切片，左上角坐标 [X:{i}, Y:{j}]。
+请先调用 change_metrics 工具获取像素级变化指标，再按以下格式输出：
+1. 【定量估算】：可调用 estimate_area 换算面积占比
+2. 【水体变化】
+3. 【植被/农田变化】
+4. 【建筑/人造地物】
+5. 【综合结论】：一句话总结
+6. 【引用】：列出用到的知识编号（如 [K1]）
+某项无变化写"无明显变化"。"""
+
+                    state = {"tile_a": tile_A, "tile_b": tile_B}
+                    res, trace, err = run_with_tools(
+                        img_bytes, prompt, state, _safe_call
+                    )
+                    if err:
+                        st.error(f"切片 {k} 失败：{err}")
+                        progress.progress(k / len(blocks))
+                        continue
+
+                    issues = verify_change(res, metrics)
+                    if issues:
+                        fix_prompt = (
+                            prompt
+                            + "\n【校验反馈】"
+                            + "；".join(issues)
+                            + "\n请结合工具结果复核并重新输出。"
+                        )
+                        res2, trace2, _ = run_with_tools(
+                            img_bytes, fix_prompt, state, _safe_call
+                        )
+                        if res2:
+                            res, trace = res2, trace + trace2
+                        else:
+                            st.caption(f"校验复核未成功：{'；'.join(issues)}")
+
+                    all_trace.extend(trace)
+                    n_done += 1
+
+                    with st.expander(
+                        f"切片 {k} [X:{i},Y:{j}] 变化检测结果", expanded=True
+                    ):
+                        st.write(res)
+                        st.caption(
+                            f"工具指标：变化像素占比 {metrics['changed_pixel_ratio']}%，"
+                            f"亮度变化 {metrics['brightness_delta']:+.1f}，"
+                            f"植被指数变化 {metrics['vegetation_index_delta']:+.1f}"
+                        )
+                        _show_sources(hits, res)
+                        if trace:
+                            st.json(trace)
+
+                    progress.progress(k / len(blocks))
+
+                st.success(f"完成 {n_done}/{len(blocks)} 个切片")
+                with st.expander(
+                    f"Agent 运行轨迹（工具调用 {len(all_trace)} 次）",
+                    expanded=False,
+                ):
+                    st.json(all_trace)
