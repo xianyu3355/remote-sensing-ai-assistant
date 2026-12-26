@@ -2,7 +2,7 @@
 """遥感影像时空智能分析系统 · 核心逻辑层（不依赖 Streamlit）
 
 包含：
-- call_qwen_vl             通义千问 VL 调用（超时+重试+结构化返回）
+- call_qwen_vl             通义千问 VL 调用（超时 + 重试 + 结构化返回）
 - compute_change_metrics   像素级变化指标（工具）
 - search_knowledge         轻量知识检索（RAG 溯源）
 - TOOLS / run_with_tools   工具调用协议与多步工具循环（Agent 执行器）
